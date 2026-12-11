@@ -60,6 +60,92 @@ def es_list_clusters(bk_biz_id: int) -> List:
     ]
 
 
+def list_es_clusters_by_ip(ips: List[str], bk_biz_id: int = None) -> Dict:
+    """根据节点 IP 反查所属的 ES 集群
+
+    Args:
+        ips: 节点 IP 列表
+        bk_biz_id: 业务 ID，指定后只在对应业务范围内查询
+
+    Returns:
+        {"clusters": [...], "not_found_ips": [...]}
+        每个集群包含基本信息以及命中的实例列表（含角色、端口、状态等）
+    """
+    # 去重并保持入参顺序，便于稳定输出
+    unique_ips = list(dict.fromkeys(ip.strip() for ip in ips if ip and ip.strip()))
+    if not unique_ips:
+        return {"clusters": [], "not_found_ips": []}
+
+    queryset = StorageInstance.objects.filter(
+        machine__ip__in=unique_ips,
+        cluster__cluster_type=ClusterType.Es,
+    )
+    if bk_biz_id is not None:
+        queryset = queryset.filter(cluster__bk_biz_id=bk_biz_id)
+
+    instances = list(
+        queryset.select_related("machine")
+        .values(
+            "id",
+            "port",
+            "instance_role",
+            "status",
+            "machine__ip",
+            "machine__bk_host_id",
+            "machine__bk_cloud_id",
+            "cluster__id",
+            "cluster__bk_biz_id",
+            "cluster__bk_cloud_id",
+            "cluster__cluster_type",
+            "cluster__immute_domain",
+            "cluster__alias",
+            "cluster__major_version",
+            "cluster__region",
+            "cluster__phase",
+        )
+        .distinct()
+    )
+
+    matched_ips = set()
+    # 按集群聚合实例信息
+    cluster_map: Dict = {}
+    for inst in instances:
+        matched_ips.add(inst["machine__ip"])
+        cluster_id = inst["cluster__id"]
+        cluster_info = cluster_map.setdefault(
+            cluster_id,
+            {
+                "bk_biz_id": inst["cluster__bk_biz_id"],
+                "bk_cloud_id": inst["cluster__bk_cloud_id"],
+                "cluster_id": cluster_id,
+                "cluster_type": inst["cluster__cluster_type"],
+                "immute_domain": inst["cluster__immute_domain"],
+                "alias": inst["cluster__alias"],
+                "es_version": inst["cluster__major_version"],
+                "region": inst["cluster__region"],
+                "phase": inst["cluster__phase"],
+                "instances": [],
+            },
+        )
+        cluster_info["instances"].append(
+            {
+                "ip": inst["machine__ip"],
+                "port": inst["port"],
+                "bk_host_id": inst["machine__bk_host_id"],
+                "bk_cloud_id": inst["machine__bk_cloud_id"],
+                "instance_role": inst["instance_role"],
+                "instance_status": inst["status"],
+            }
+        )
+
+    clusters = sorted(cluster_map.values(), key=lambda item: (item["bk_biz_id"], item["cluster_id"]))
+    for cluster in clusters:
+        cluster["instances"].sort(key=lambda item: (item["ip"], item["port"]))
+
+    not_found_ips = [ip for ip in unique_ips if ip not in matched_ips]
+    return {"clusters": clusters, "not_found_ips": not_found_ips}
+
+
 def _get_machine_stats(all_machine_ids) -> Dict:
     """统计机器分布信息"""
     from backend.db_meta.models import Machine
